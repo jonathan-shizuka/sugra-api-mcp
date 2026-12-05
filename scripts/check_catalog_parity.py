@@ -22,6 +22,11 @@ Exit codes are chosen so the gate cannot die quietly:
   0  SKIPPED - only for a TRANSIENT fetch failure (connection reset, timeout,
      5xx). An outage must not read as "the catalog drifted"; the scheduled run
      retries it.
+
+With --drift-output FILE (catalog-parity.yml passes $GITHUB_OUTPUT) the verdict
+is appended to FILE as drift=true or drift=false, and DRIFT exits 0: the
+workflow acts on drift=true by opening the resync PR. A check that could not
+run still exits 1 and appends nothing, so a broken gate stays red.
 """
 
 from __future__ import annotations
@@ -38,7 +43,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from sugra_api_mcp.catalog.builder import build_catalog_from_openapi  # noqa: E402
+from sugra_api_mcp.catalog.builder import (  # noqa: E402
+    SIDE_EFFECT_OPERATIONS,
+    build_catalog_from_openapi,
+)
 from sugra_api_mcp.catalog.models import Catalog  # noqa: E402
 
 DEFAULT_SPEC = "https://sugra.ai/openapi.json"
@@ -92,10 +100,21 @@ def read_spec(source: str) -> bytes:
     return path.read_bytes()
 
 
+def record_drift(path: Path | None, drift: bool) -> None:
+    """Append drift=true|false to a workflow output file, when one was given."""
+    if path is not None:
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"drift={'true' if drift else 'false'}\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check bundled catalog against an API spec.")
     parser.add_argument("--spec", default=DEFAULT_SPEC, help="Spec path or http(s) URL.")
     parser.add_argument("--bundle", type=Path, default=BUNDLE)
+    parser.add_argument(
+        "--drift-output", type=Path, default=None,
+        help="Append drift=true or drift=false to this file and exit 0 on drift.",
+    )
     args = parser.parse_args()
 
     bundle = load_bundle(args.bundle)
@@ -112,6 +131,7 @@ def main() -> int:
     except SpecUnavailable as exc:
         print(f"SKIPPED: {exc}")
         print("  Transient - the scheduled parity run will retry.")
+        record_drift(args.drift_output, False)
         return 0
 
     # The stamp authenticates the SOURCE BYTES, not the generated catalog, so it
@@ -122,27 +142,34 @@ def main() -> int:
     spec_sha = hashlib.sha256(raw).hexdigest()
     stamp_matches = bool(bundle.spec_sha256) and bundle.spec_sha256 == spec_sha
 
+    # The builder leaves out SIDE_EFFECT_OPERATIONS, so a spec that serves one
+    # is not drift, and a bundle that carries one is.
     current = build_catalog_from_openapi(json.loads(raw.decode("utf-8")), source=args.spec)
     missing = sorted(current.operation_ids - bundle.operation_ids)
-    extra = sorted(bundle.operation_ids - current.operation_ids)
+    side_effects = sorted(bundle.operation_ids & SIDE_EFFECT_OPERATIONS)
+    extra = sorted(bundle.operation_ids - current.operation_ids - SIDE_EFFECT_OPERATIONS)
 
     # Matching operation IDs are NOT a matching contract. A path, method,
     # parameter, required-body flag or body schema can change while the id stays
     # put, and a client would then call a stale signature against the live API -
     # exactly the failure this gate exists to prevent, so compare the whole
-    # generated endpoint, not just its name.
-    bundle_by_id = {e.operation_id: e.to_dict() for e in bundle.endpoints}
-    current_by_id = {e.operation_id: e.to_dict() for e in current.endpoints}
+    # generated endpoint, not just its name - the macro key index included,
+    # since search reads it.
+    bundle_by_id = {e.operation_id: e.to_dict(include_macro_keys=True)
+                    for e in bundle.endpoints}
+    current_by_id = {e.operation_id: e.to_dict(include_macro_keys=True)
+                     for e in current.endpoints}
     changed = sorted(
         op_id for op_id in bundle_by_id.keys() & current_by_id.keys()
         if bundle_by_id[op_id] != current_by_id[op_id]
     )
 
-    if not missing and not extra and not changed:
+    if not missing and not extra and not changed and not side_effects:
         print(f"OK: {bundle.endpoint_count} operations match the spec in full "
               f"(ids, paths, parameters, bodies); spec sha256 {spec_sha[:12]}... "
               + ("matches the bundle stamp." if stamp_matches
                  else "differs from the bundle stamp (spec text changed, catalog did not)."))
+        record_drift(args.drift_output, False)
         return 0
 
     print(f"DRIFT: bundled catalog does not match {args.spec}")
@@ -157,6 +184,9 @@ def main() -> int:
     if extra:
         print(f"  not in the spec ({len(extra)}): {', '.join(extra[:20])}"
               + (" ..." if len(extra) > 20 else ""))
+    if side_effects:
+        print(f"  operations with side effects in the bundle ({len(side_effects)}): "
+              f"{', '.join(side_effects)} - the builder leaves these out")
     if changed:
         print(f"  same id, changed contract ({len(changed)}):")
         for op_id in changed[:10]:
@@ -169,6 +199,11 @@ def main() -> int:
             print(f"    ... and {len(changed) - 10} more")
     print("  Rebuild the bundle:  python scripts/build_endpoint_catalog.py "
           f"--source {args.spec}")
+    if args.drift_output is not None:
+        # The workflow treats drift as work to do, not as a failure: it opens
+        # the resync PR on drift=true.
+        record_drift(args.drift_output, True)
+        return 0
     return 1
 
 

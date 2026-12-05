@@ -5,13 +5,27 @@ name: Catalog parity
 # in this repo therefore cannot be the only trigger - without a schedule the
 # stale-catalog condition this gate exists to catch can persist indefinitely
 # while every check stays green.
+#
+# On DRIFT the `resync` job opens or updates a single resync PR (branch
+# ci/catalog-resync, author Arman Obosyan via the catalog token) and the run
+# ends green with a notice: the PR is the landing path. A run is red only when
+# something is broken - the parity check could not run, the token fetch failed,
+# or the PR could not be opened or updated. Outside main no PR is opened, so
+# drift fails the run there. test.yml on pull_request stays a fail-on-drift
+# gate and does not open PRs.
+#
+# The catalog token lives in Azure Key Vault. Only the `resync` job can read it:
+# it runs only on drift and only from main, in the `catalog` environment, and
+# the identity it logs in as can read that one secret and nothing else.
 on:
   # Preferred trigger: the API repository announces that its OpenAPI document
   # changed. This is the only signal that arrives exactly when drift is created,
   # and unlike `schedule` it does not stop firing when this repository is quiet
   # (GitHub disables scheduled workflows after 60 days without repository
   # activity - precisely the inactive stretch in which drift would accumulate
-  # unseen).
+  # unseen). The live spec is deploy-built (static/openapi.json is gitignored),
+  # so the dispatch fires after a successful post-swap production probe, not on
+  # PR merge.
   repository_dispatch:
     types: [api-spec-changed]
   schedule:
@@ -20,17 +34,101 @@ on:
     - cron: '17 6 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: read
+
 jobs:
   parity:
     runs-on: ubuntu-latest
+    outputs:
+      drift: ${{ steps.parity.outputs.drift == 'true' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          python-version: '3.13'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
       - name: Install
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev,http]"
+      # Drift is an output, not a failure: the step is red only when the check
+      # could not run.
       - name: Compare the bundled catalog with the live spec
-        run: python scripts/check_catalog_parity.py
+        id: parity
+        run: python scripts/check_catalog_parity.py --drift-output "$GITHUB_OUTPUT"
+      # On main the `resync` job opens or updates the PR instead.
+      - name: Fail the job on drift outside main
+        if: steps.parity.outputs.drift == 'true' && github.ref != 'refs/heads/main'
+        run: |
+          echo "Catalog drifted from the live spec. A resync PR is opened only from main."
+          exit 1
+
+  resync:
+    needs: parity
+    if: needs.parity.outputs.drift == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # The `catalog` environment admits main only. Its OIDC subject is the one
+    # the catalog identity trusts, and that identity can read the catalog token
+    # and nothing else.
+    environment: catalog
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # History for branching ci/catalog-resync from origin/main. Credentials
+          # stay off: this repo is public, and the resync push must use the
+          # catalog token (GITHUB_TOKEN would commit as github-actions[bot] and
+          # that PR would not trigger Test).
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,http]"
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Fetch the catalog token
+        env:
+          KEY_VAULT: ${{ secrets.AZURE_KEY_VAULT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          f="$RUNNER_TEMP/catalog_token"
+          az keyvault secret download --vault-name "$KEY_VAULT" --name mcp-catalog-token --file "$f" --encoding utf-8
+          test -s "$f"
+          echo "::add-mask::$(cat "$f")"
+          az logout
+      - name: Open or update a catalog resync PR
+        id: pr
+        run: |
+          token="$(cat "$RUNNER_TEMP/catalog_token")"
+          MCP_CATALOG_TOKEN="$token" GH_TOKEN="$token" python scripts/open_catalog_resync.py --pushed-output "$GITHUB_OUTPUT"
+      - name: Remove the token file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/catalog_token"
+      # Reached only after the PR step succeeded, so drift ends green. Its pushed
+      # output tells a run that opened or updated the PR from one that found the
+      # PR already holding this spec on this main and pushed nothing. The step
+      # writes one or the other whenever it succeeds, so any other value is a
+      # wiring fault and shows as a warning that claims neither.
+      - name: Report the drift
+        env:
+          PUSHED: ${{ steps.pr.outputs.pushed }}
+        run: |
+          case "$PUSHED" in
+            true) echo "::notice title=Catalog drift::Catalog drifted from the live spec. The resync PR on ci/catalog-resync is opened or updated." ;;
+            false) echo "::notice title=Catalog drift::Catalog drifted from the live spec. The resync PR on ci/catalog-resync is already current, nothing pushed." ;;
+            *) echo "::warning title=Catalog drift::Catalog drifted from the live spec. The resync step did not report whether it pushed." ;;
+          esac

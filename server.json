@@ -1,25 +1,26 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "ai.sugra/api-mcp",
-  "title": "Sugra API",
-  "description": "Gateway between LLM agents and world data through eight tools and a bundled endpoint catalog.",
+  "title": "Sugra MCP",
+  "description": "Connect AI agents to primary sources - markets, macro, news, earth, network, entities and research.",
   "repository": {
     "url": "https://github.com/Sugra-Systems/sugra-api-mcp",
     "source": "github"
   },
-  "version": "0.9.2",
+  "version": "0.14.1",
+  "websiteUrl": "https://mcp.sugra.ai",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "sugra-api-mcp",
-      "version": "0.9.2",
+      "version": "0.14.1",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "SUGRA_API_KEY",
-          "description": "Your Sugra API key (sugra_...). Required for data tools; catalog tools work without it. Free key: https://app.sugra.ai/settings/billing (50 req/day). Only env var needed for local installs and directory sandboxes.",
+          "description": "Your Sugra API key (sugra_...). Required for data tools; catalog tools work without it. Free key: https://app.sugra.ai/register (50 req/day). Only env var needed for local installs and directory sandboxes.",
           "isRequired": true,
           "format": "string",
           "isSecret": true
@@ -30,7 +31,7 @@
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://app.sugra.ai/mcp"
+      "url": "https://mcp.sugra.ai/mcp"
     }
   ]
 }

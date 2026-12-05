@@ -109,6 +109,60 @@ def test_prompt_operation_ids_exist_in_bundled_catalog(monkeypatch, prompt_name)
             pytest.fail(f"{prompt_name} references unknown operation_id {operation_id}")
 
 
+def test_sanctions_screening_step_one_agrees_with_the_entity_screen_contract(
+    monkeypatch,
+):
+    from sugra_api_mcp.catalog.loader import load_catalog
+
+    mcp, _ = _registered_prompts(monkeypatch)
+    text = _render_text(mcp, "sanctions_screening")
+    step_one = next(line for line in text.splitlines() if line.startswith("1. "))
+    contract = load_catalog().get("post_entity_screen").description
+
+    # Each claim the prompt makes about dob, country and nationality must be
+    # a phrase the bundled operation description itself uses, so the prompt
+    # cannot drift from the contract it relays.
+    claims = (
+        "re-score and re-order the name candidates",
+        "a match raises a candidate's score, a contradiction lowers it",
+        "the effects of the fields add up, so they can offset",
+        "No field removes a candidate",
+        "a lowered candidate stays listed",
+        "match alone never lifts a candidate to",
+        # The one exception to "a match raises": a candidate held at review,
+        # found only through another transliteration or a French reading.
+        "does not raise its score, and a contradicted one still lowers it",
+    )
+    for claim in claims:
+        assert claim in contract, f"contract no longer says {claim!r}"
+        assert claim in step_one, f"step 1 does not say {claim!r}"
+    # The exception's condition, as the contract states it and the prompt
+    # relays it in its own words.
+    for contract_says, step_one_says in (
+        ("One exception holds a candidate at `review`", 'a candidate held at "review"'),
+        ("only as another transliteration", "only through another transliteration"),
+        ("only a French reading of a word of the name sent found", "a French reading"),
+    ):
+        assert contract_says in contract, f"contract no longer says {contract_says!r}"
+        assert step_one_says in step_one, f"step 1 does not say {step_one_says!r}"
+
+    assert step_one == (
+        '1. Call sugra_entity_screen with name="Example Holdings". Add country, dob, '
+        "or nationality when known: they re-score and re-order the name candidates: "
+        "a match raises a candidate's score, a contradiction lowers it (except a "
+        'candidate held at "review" because it was found only through another '
+        "transliteration or a French reading: a matching field does not raise its "
+        "score, and a contradicted one still lowers it), and the effects "
+        "of the fields add up, so they can offset. No field removes a candidate (a "
+        "lowered candidate stays listed), and a country or nationality match alone "
+        "never lifts a candidate to hit."
+    )
+    # The contract drops no candidate for a contradicted field: the prompt
+    # never says one demotes or removes it.
+    assert "demote" not in step_one.lower()
+    assert "narrow" not in step_one.lower()
+
+
 def test_prompt_module_source_follows_copy_rules():
     from sugra_api_mcp.tools import prompts as prompts_module
 

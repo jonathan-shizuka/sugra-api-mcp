@@ -43,6 +43,41 @@ class EndpointParameter(BaseModel):
         return result
 
 
+class MacroKey(BaseModel):
+    """One curated series an operation serves under a fixed key.
+
+    ``key`` is "<country>/<section>", the two path values that select the
+    series; ``title`` is the series' own name, which search matches a query
+    against; ``freq`` is how often it is observed ("monthly"), empty when the
+    spec does not say.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    key: str
+    title: str = ""
+    freq: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MacroKey:
+        return cls(
+            key=str(data["key"]),
+            title=str(data.get("title") or ""),
+            freq=str(data.get("freq") or ""),
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        result = {"key": self.key, "title": self.title}
+        if self.freq:
+            result["freq"] = self.freq
+        return result
+
+    @property
+    def params(self) -> dict[str, str]:
+        country, _, section = self.key.partition("/")
+        return {"country": country, "section": section}
+
+
 class Endpoint(BaseModel):
     """Single callable Sugra API operation."""
 
@@ -63,6 +98,30 @@ class Endpoint(BaseModel):
     # time); {} for endpoints without a JSON body. Lets describe_endpoint
     # show the exact body shape instead of clients guessing keys.
     request_body_schema: dict[str, Any] = Field(default_factory=dict)
+    # The spec's deprecated flag, carried into the bundle
+    # so search can penalize deprecated routes; replaced_by names the live
+    # replacement operation when one exists (v1 path re-published under v2).
+    deprecated: bool = False
+    replaced_by: str | None = None
+    # Conditionally-required parameter groups
+    # from the spec's x-sugra-required-groups extension - at least one group
+    # must be fully covered before the gateway dispatches.
+    required_groups: tuple[tuple[str, ...], ...] = ()
+    groups_mutually_exclusive: bool = False
+    # Search vocabulary from the spec's x-sugra-keywords vendor extension -
+    # lowercase synonyms/labels a query might use that the operation's own
+    # path/summary/description never spell out (coffee, cocoa, sugar,
+    # gasoline, ...). Empty for every operation the API does not annotate.
+    keywords: list[str] = Field(default_factory=list)
+    # The curated series behind a country/section operation, from the spec's
+    # x-sugra-macro-keys extension: search reads a query's indicator words
+    # against their titles and names the matching keys in the hit. Hundreds
+    # of entries, so describe_endpoint leaves them out (see to_dict).
+    macro_keys: list[MacroKey] = Field(default_factory=list)
+    # From the spec's x-sugra-open-query extension: the API handler reads
+    # filters from the raw query string beyond its declared parameters, so an
+    # undeclared key is a real filter there and the gateway passes it on.
+    open_query: bool = False
 
     @property
     def required_parameters(self) -> list[str]:
@@ -90,9 +149,29 @@ class Endpoint(BaseModel):
             ],
             request_body_required=bool(data.get("request_body_required", False)),
             request_body_schema=dict(data.get("request_body_schema") or {}),
+            deprecated=bool(data.get("deprecated", False)),
+            replaced_by=(str(data["replaced_by"])
+                         if data.get("replaced_by") else None),
+            required_groups=tuple(
+                tuple(str(name) for name in group)
+                for group in (data.get("required_groups") or [])
+            ),
+            groups_mutually_exclusive=bool(data.get("groups_mutually_exclusive", False)),
+            keywords=[str(word) for word in (data.get("keywords") or [])],
+            macro_keys=[
+                MacroKey.from_dict(item)
+                for item in (data.get("macro_keys") or [])
+                if isinstance(item, dict) and item.get("key")
+            ],
+            open_query=data.get("open_query") is True,
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_macro_keys: bool = False) -> dict[str, Any]:
+        """The endpoint as a dict; ``include_macro_keys`` adds the key index.
+
+        The bundle and the parity check carry the index; describe_endpoint
+        does not, since its hundreds of entries would crowd out the schema.
+        """
         result: dict[str, Any] = {
             "operation_id": self.operation_id,
             "method": self.method,
@@ -111,6 +190,21 @@ class Endpoint(BaseModel):
         # keys in the bundled catalog and in describe_endpoint output.
         if self.request_body_schema:
             result["request_body_schema"] = self.request_body_schema
+        # Omit-when-default keeps 1500+ live endpoints free of dead keys.
+        if self.deprecated:
+            result["deprecated"] = True
+        if self.replaced_by:
+            result["replaced_by"] = self.replaced_by
+        if self.required_groups:
+            result["required_groups"] = [list(group) for group in self.required_groups]
+            if self.groups_mutually_exclusive:
+                result["groups_mutually_exclusive"] = True
+        if self.keywords:
+            result["keywords"] = self.keywords
+        if self.open_query:
+            result["open_query"] = True
+        if include_macro_keys and self.macro_keys:
+            result["macro_keys"] = [item.to_dict() for item in self.macro_keys]
         return result
 
 
@@ -171,7 +265,9 @@ class Catalog(BaseModel):
         payload: dict[str, Any] = {
             "source": self.source,
             "endpoint_count": self.endpoint_count,
-            "endpoints": [endpoint.to_dict() for endpoint in self.endpoints],
+            "endpoints": [
+                endpoint.to_dict(include_macro_keys=True) for endpoint in self.endpoints
+            ],
         }
         # Omitted rather than emitted as null when absent, so an older bundle
         # round-trips byte-identically through load -> dump.

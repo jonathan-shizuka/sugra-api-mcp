@@ -7,7 +7,15 @@ import asyncio
 import json
 import os
 import sys
-from typing import Literal
+from typing import Any, Literal
+
+# How long uvicorn waits on SIGTERM for open connections to finish before it
+# cancels them. Only plain responses wait: SSE streams close when the signal
+# arrives. The lifespan exit then writes the last gate summary, closes the
+# Sugra API clients and the authenticator, and flushes telemetry for at most
+# gate.FLUSH_TIMEOUT_SECONDS, so the service manager's stop timeout must allow
+# this plus that.
+GRACEFUL_SHUTDOWN_SECONDS = 45
 
 
 def _print_json(payload: object) -> None:
@@ -34,6 +42,29 @@ def _add_server_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def uvicorn_settings(host: str, port: int) -> dict[str, Any]:
+    """The parameters the HTTP transport passes to uvicorn.run.
+
+    uvicorn writes its default headers into each response the app sends to an
+    HTTP request and into its own 500, and, under the httptools parser the http
+    extra installs, into its own 400 for a request it cannot parse. With
+    server_header off it adds no `server: uvicorn` of its own, so those
+    responses carry exactly the one Server header given here. The header is
+    computed once, when the server starts; /health reads
+    SUGRA_MCP_SERVER_VERSION on every request.
+    """
+    from .config import server_header_value
+
+    return {
+        "host": host,
+        "port": port,
+        "log_level": "info",
+        "timeout_graceful_shutdown": GRACEFUL_SHUTDOWN_SECONDS,
+        "server_header": False,
+        "headers": [("server", server_header_value())],
+    }
+
+
 def _run_server(args: argparse.Namespace) -> None:
     # Initialise Azure Monitor instrumentation BEFORE importing tools so the
     # @trace_mcp_tool decorator picks up the configured tracer. No-op when
@@ -44,7 +75,14 @@ def _run_server(args: argparse.Namespace) -> None:
 
     # Import tools to register them with the FastMCP instance.
     from . import tools  # noqa: F401
+    from .config import validate_startup_budgets
     from .server import mcp
+
+    # Fail on the startup path, where an operator sees it.
+    # Nothing here called load_config before, so a budget that cannot bound
+    # anything started cleanly and first appeared as an unstructured 500 from
+    # inside the auth middleware. Both transports validate.
+    validate_startup_budgets()
 
     transport: Literal["stdio", "streamable-http"] = args.transport
     if transport == "stdio":
@@ -53,9 +91,16 @@ def _run_server(args: argparse.Namespace) -> None:
         import uvicorn
         from starlette.middleware.cors import CORSMiddleware
 
+        from . import gate, limits, teardown_filter
         from .auth import Authenticator, AuthMiddleware
         from .config import load_allowed_origins, load_auth_config
+        from .server import close_clients
         from .tools.agent import register_agent_tools
+
+        # The SDK transport's session teardown races are counted, not logged
+        # as server errors (teardown_filter). HTTP only: stdio has no sessions
+        # to end.
+        teardown_filter.install()
 
         # Hosted-only Agent Context Layer tools: registered from the HTTP
         # branch ONLY (a stdio process never gets them even with the env var
@@ -64,21 +109,34 @@ def _run_server(args: argparse.Namespace) -> None:
         register_agent_tools()
 
         auth = Authenticator(load_auth_config())
+        # The request limits (SUGRA_MCP_LIMITS): None, and nothing else done for
+        # them, unless the setting is on. Built here so a bad setting stops the
+        # start instead of the first request.
+        request_limits = limits.build_limits()
         app = mcp.streamable_http_app()
-        # Human-facing landing on the host root + liveness probe. HTTP-only
-        # surface (never registered for stdio); AuthMiddleware exempts exactly
-        # these two GET paths via PUBLIC_GET_PATHS.
+        # Human-facing landing on the host root + liveness probe + the skills
+        # index. HTTP-only surface (never registered for stdio); AuthMiddleware
+        # exempts exactly these GET paths via PUBLIC_GET_PATHS.
         from starlette.routing import Route
 
-        from .web import health, landing
+        from .web import PostOnlyMiddleware, health, landing, skills_routes
 
         app.router.routes.append(Route("/", landing, methods=["GET"]))
         app.router.routes.append(Route("/health", health, methods=["GET"]))
+        app.router.routes.extend(skills_routes())
         # Order matters: Starlette applies middleware in REVERSE registration
-        # order, so AuthMiddleware added first ends up as the inner layer and
-        # CORSMiddleware added second wraps it as the outer layer. OPTIONS
-        # preflight is then handled by CORS before reaching auth.
+        # order, so the layer added first is the innermost. PostOnlyMiddleware,
+        # added first, sits inside AuthMiddleware, the optional
+        # AdmissionMiddleware, CORSMiddleware and GateMiddleware: a GET or
+        # DELETE on the MCP endpoint gets 405 only once it has passed auth, and
+        # one without a credential gets the 401 challenge first. CORS, outside
+        # auth, still answers the OPTIONS preflight before auth sees it.
+        app.add_middleware(PostOnlyMiddleware, path=mcp.settings.streamable_http_path)
         app.add_middleware(AuthMiddleware, authenticator=auth)
+        if request_limits is not None:
+            # Between auth and CORS: it runs before the credential is checked,
+            # and what it refuses still carries the CORS headers.
+            app.add_middleware(limits.AdmissionMiddleware, limits=request_limits)
         app.add_middleware(
             CORSMiddleware,
             allow_origins=load_allowed_origins(),
@@ -98,7 +156,25 @@ def _run_server(args: argparse.Namespace) -> None:
             ],
             max_age=86400,
         )
-        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        # Added last, so it wraps CORS and auth too and records the status the
+        # client was actually sent.
+        gate_options: dict[str, Any] = {"max_body_bytes": mcp.settings.max_request_body_size}
+        if request_limits is not None:
+            # The same setting turns on the extra demand counts.
+            gate_options["extended_demand"] = True
+        app.add_middleware(gate.GateMiddleware, **gate_options)
+        # The summaries and the exit work run around the app's own lifespan,
+        # which runs the MCP session manager. The exit work closes every Sugra
+        # API client and the authenticator's connection pool after the last
+        # summary, before the telemetry flush. The race counts are written by
+        # the teardown_filter lifespan wrapper, which sits inside them: its
+        # last write runs after the session manager has stopped and before
+        # the exit work and the telemetry flush.
+        app.router.lifespan_context = gate.wrap_lifespan(
+            teardown_filter.wrap_lifespan(app.router.lifespan_context),
+            on_exit=(close_clients, auth.aclose),
+        )
+        uvicorn.run(app, **uvicorn_settings(args.host, args.port))
 
 
 async def _call_operation(args: argparse.Namespace) -> dict[str, object]:
@@ -120,7 +196,7 @@ async def _call_operation(args: argparse.Namespace) -> dict[str, object]:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="sugra-api-mcp",
-        description="Sugra API MCP server - connector between LLM agents and world data.",
+        description="Sugra MCP server - the connector between AI assistants and Sugra Data.",
     )
     _add_server_args(parser)
     subparsers = parser.add_subparsers(dest="command")
@@ -191,6 +267,12 @@ def main() -> None:
             }
         )
     elif args.command == "search":
+        from .catalog.search import query_limit_error
+
+        refusal = query_limit_error(args.query)
+        if refusal is not None:
+            _print_json(refusal)
+            raise SystemExit(2)
         _print_json(
             {
                 "results": search_catalog(

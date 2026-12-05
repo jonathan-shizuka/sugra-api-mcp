@@ -25,6 +25,25 @@ def test_tools_register(monkeypatch):
     assert names == expected, f"Mismatch: missing={expected - names}, extra={names - expected}"
 
 
+def test_every_tool_parameter_carries_a_description(monkeypatch):
+    monkeypatch.setenv("SUGRA_API_KEY", "dummy")
+    import asyncio
+
+    from sugra_api_mcp import tools  # noqa: F401
+    from sugra_api_mcp.server import mcp
+
+    tool_list = asyncio.run(mcp.list_tools())
+
+    bare = [
+        f"{tool.name}.{name}"
+        for tool in tool_list
+        for name, schema in tool.inputSchema.get("properties", {}).items()
+        if not schema.get("description")
+    ]
+    assert tool_list
+    assert bare == [], f"parameters without a description: {bare}"
+
+
 def test_tools_advertise_oauth_security_schemes_for_chatgpt(monkeypatch):
     monkeypatch.setenv("SUGRA_API_KEY", "dummy")
     import asyncio
@@ -84,10 +103,10 @@ def test_streamable_http_public_discovery_exposes_oauth_security_schemes(monkeyp
         )
 
         assert init_response.status_code == 200
-        session_id = init_response.headers.get("mcp-session-id")
-        assert session_id
+        # Stateless: no session id comes back, and the requests after carry none.
+        assert "mcp-session-id" not in init_response.headers
 
-        session_headers = {**headers, "mcp-session-id": session_id}
+        session_headers = dict(headers)
         initialized_response = client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},

@@ -1,6 +1,6 @@
-"""Deterministic live smoke set for the hosted MCP agent surface (MCP-2.4).
+"""Deterministic live smoke set for the hosted MCP agent surface.
 
-Run on demand against app.sugra.ai/mcp (never in CI - needs the live API and
+Run on demand against mcp.sugra.ai/mcp (never in CI - needs the live API and
 SUGRA_TEST_API_KEY):
 
     python -m evals.smoke_live
@@ -69,7 +69,7 @@ async def s2_tool_count(session) -> None:
     ok = len(names) == EXPECTED_HOSTED_TOOL_COUNT and {
         "resolve_entity", "get_snapshot", "get_timeseries"
     }.issubset(set(names))
-    record("S2 tools/list == 11 incl agent tools", ok, f"got {len(names)}: {names}")
+    record(f"S2 tools/list == {EXPECTED_HOSTED_TOOL_COUNT} incl agent tools", ok, f"got {len(names)}: {names}")
 
 
 async def s3_weighted_cost(session) -> None:

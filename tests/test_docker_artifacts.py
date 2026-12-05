@@ -30,6 +30,8 @@ PASSTHROUGH_ENV_VARS = [
     "SUGRA_TIMEOUT",
     "SUGRA_MCP_ALLOWED_ORIGINS",
     "SUGRA_MCP_ALLOWED_HOSTS",
+    "SUGRA_MCP_UI_WIDGETS",
+    "SUGRA_MCP_SERVER_VERSION",
 ]
 
 
@@ -66,7 +68,7 @@ def test_dockerfile_pins_expected_base_image_family() -> None:
     froms = [
         instr.split()[1] for instr in _dockerfile_instructions() if instr.startswith("FROM ")
     ]
-    assert froms == ["python:3.13-slim"]
+    assert froms == ["python:3.15-slim"]
 
 
 def test_dockerfile_builds_package_from_repo_source_with_http_extra() -> None:
@@ -123,6 +125,12 @@ def test_compose_environment_is_bare_name_passthrough() -> None:
         assert name in env, f"{name} must pass through from the shell environment"
     for entry in env:
         assert "=" not in entry, f"no baked values in compose environment: {entry}"
+
+
+def test_self_hosting_guide_names_every_passthrough_variable() -> None:
+    guide = (REPO_ROOT / "docs" / "self-hosting.md").read_text(encoding="utf-8")
+    for name in PASSTHROUGH_ENV_VARS:
+        assert f"`{name}`" in guide, f"docs/self-hosting.md must name {name}"
 
 
 def test_compose_healthcheck_hits_health_route() -> None:

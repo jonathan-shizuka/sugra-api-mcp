@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 from typing import Any, ClassVar
 
+import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+
 from sugra_api_mcp.catalog.builder import build_catalog_from_openapi
 from sugra_api_mcp.catalog.models import Catalog, Endpoint
 from sugra_api_mcp.catalog.search import known_sources, known_toolsets
@@ -18,11 +21,15 @@ class FakeClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict[str, Any] | None, dict[str, Any] | None]] = []
 
-    async def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def get(
+        self, path: str, params: dict[str, Any] | None = None, **_kwargs: Any
+    ) -> dict[str, Any]:
         self.calls.append(("GET", path, params, None))
         return {"data": [{"symbol": "AAPL", "price": 200, "extra": "drop"}], "meta": {}}
 
-    async def post(self, path: str, json: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def post(
+        self, path: str, json: dict[str, Any] | None = None, **_kwargs: Any
+    ) -> dict[str, Any]:
         self.calls.append(("POST", path, None, json))
         return {"data": {"ok": True}, "meta": {}}
 
@@ -32,6 +39,7 @@ class FakeClient:
         path: str,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        **_kwargs: Any,
     ) -> dict[str, Any]:
         self.calls.append((method, path, params, json))
         return {"data": {"ok": True}, "meta": {}}
@@ -58,8 +66,14 @@ async def test_call_endpoint_builds_correct_get_request(monkeypatch) -> None:
 
 
 async def test_call_endpoint_post_preserves_query_params_and_body(monkeypatch) -> None:
+    # The fixture's openfigi_map declares no query parameter, and an
+    # undeclared key is now refused before dispatch: declare one here.
+    spec = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    spec["paths"]["/api/v1/openfigi/map"]["post"]["parameters"] = [
+        {"name": "limit", "in": "query", "schema": {"type": "integer"}}
+    ]
     fake = FakeClient()
-    monkeypatch.setattr(gateway, "load_catalog", _fixture_catalog)
+    monkeypatch.setattr(gateway, "load_catalog", lambda: build_catalog_from_openapi(spec))
     monkeypatch.setattr(gateway, "get_client", lambda: fake)
 
     result = await gateway.call_endpoint(
@@ -127,7 +141,9 @@ async def test_call_endpoint_applies_fields_to_envelope_less_payload(monkeypatch
     """
 
     class FlatClient(FakeClient):
-        async def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        async def get(
+            self, path: str, params: dict[str, Any] | None = None, **_kwargs: Any
+        ) -> dict[str, Any]:
             self.calls.append(("GET", path, params, None))
             return {
                 "ip": "8.8.8.8",
@@ -397,10 +413,10 @@ class StructuredErrorClient:
         "timeout_s": 30.0,
     }
 
-    async def get(self, path, params=None):
+    async def get(self, path, params=None, **_kwargs):
         return dict(self.ERROR)
 
-    async def request(self, method, path, params=None, json=None):
+    async def request(self, method, path, params=None, json=None, **_kwargs):
         return dict(self.ERROR)
 
 
@@ -424,10 +440,10 @@ async def test_call_endpoint_returns_structured_error_without_shaping(monkeypatc
 class RaisingClient:
     """Mimics an unexpected non-httpx failure inside the call path."""
 
-    async def get(self, path, params=None):
+    async def get(self, path, params=None, **_kwargs):
         raise RuntimeError("unexpected internal failure")
 
-    async def request(self, method, path, params=None, json=None):
+    async def request(self, method, path, params=None, json=None, **_kwargs):
         raise RuntimeError("unexpected internal failure")
 
 
@@ -443,7 +459,7 @@ async def test_call_endpoint_catches_unexpected_exception(monkeypatch) -> None:
     assert result["operation_id"] == "quotes_symbol_price"
     assert result["exception_type"] == "RuntimeError"
     assert "unexpected internal failure" in result["reason"]
-    # Codex finding: the README contract promises elapsed_ms on ALL error
+    # The error contract (docs/reference.md) promises elapsed_ms on ALL error
     # payloads - the safety-net path must carry it too.
     assert isinstance(result["elapsed_ms"], int)
 
@@ -486,7 +502,7 @@ async def test_call_endpoint_shapes_success_payload_containing_error_key(monkeyp
     top-level error note must still get shaped (limit applied), not returned raw."""
 
     class PartialClient:
-        async def get(self, path, params=None):
+        async def get(self, path, params=None, **_kwargs):
             return {"data": [{"v": 1}, {"v": 2}], "error": "partial", "meta": {}}
 
     monkeypatch.setattr(gateway, "load_catalog", _fixture_catalog)
@@ -597,10 +613,22 @@ async def test_fetch_data_passes_dict_body_through(monkeypatch) -> None:
     assert result["data"] == {"ok": True}
 
 
+# The body schema both gateway tools advertise. The object and null
+# branches are what the published listing already describes; the array branch
+# types its items as objects, because the one catalog operation that takes a
+# top-level array body (post_openfigi_mapping) takes an array of objects.
+_BODY_SCHEMA_BRANCHES = [
+    {"type": "object", "additionalProperties": True},
+    {"type": "array", "items": {"type": "object", "additionalProperties": True}},
+    {"type": "null"},
+]
+
+
 async def test_gateway_body_tool_schemas_accept_arrays(monkeypatch) -> None:
     """The regression lived in FastMCP validation, before tool code ran:
     the generated input schema for `body` must allow object AND array on
-    both gateway tools."""
+    both gateway tools. The array branch types its items as objects: an
+    untyped `items: {}` advertised any JSON value as a body item."""
     monkeypatch.setenv("SUGRA_API_KEY", "dummy")
     from sugra_api_mcp.server import mcp
 
@@ -609,4 +637,183 @@ async def test_gateway_body_tool_schemas_accept_arrays(monkeypatch) -> None:
         body_schema = tools[name].inputSchema["properties"]["body"]
         types = {sub.get("type") for sub in body_schema.get("anyOf", [])}
         assert {"object", "array"} <= types, f"{name} body schema rejects arrays: {body_schema}"
+        array = next(sub for sub in body_schema["anyOf"] if sub.get("type") == "array")
+        assert array.get("items") == {"type": "object", "additionalProperties": True}, (
+            f"{name} body array items are not typed as objects: {array}"
+        )
+        branches = body_schema["anyOf"]
+        assert len(branches) == len(_BODY_SCHEMA_BRANCHES) and all(
+            branch in branches for branch in _BODY_SCHEMA_BRANCHES
+        ), f"{name} body is no longer object | array of objects | null: {body_schema}"
+
+
+# ---- The typed array branch holds at the protocol, not only in the schema ----
+
+_GATEWAY_BODY_TOOLS = ("call_endpoint", "fetch_data")
+
+
+def _route_both_tools_to(monkeypatch, operation_id: str, fake: FakeClient) -> list[str]:
+    """Pin both gateway tools to one fixture operation and record every
+    catalog load. A load means the tool body ran, so a refusal that shows no
+    load came from argument validation, before any tool code."""
+    loads: list[str] = []
+
+    def catalog():
+        loads.append(operation_id)
+        return _fixture_catalog()
+
+    monkeypatch.setattr(gateway, "load_catalog", catalog)
+    monkeypatch.setattr(gateway, "get_client", lambda: fake)
+    monkeypatch.setattr(
+        gateway,
+        "search_catalog",
+        lambda *args, **kwargs: [{"operation_id": operation_id}],
+    )
+    return loads
+
+
+def _body_arguments(tool: str, operation_id: str, body: Any) -> dict[str, Any]:
+    """call_endpoint names the operation; fetch_data reaches it through the pinned search."""
+    if tool == "call_endpoint":
+        return {"operation_id": operation_id, "body": body}
+    return {"query": "map identifiers", "body": body}
+
+
+async def _call_over_protocol(tool: str, arguments: dict[str, Any]):
+    from sugra_api_mcp.server import mcp
+
+    async with create_connected_server_and_client_session(mcp) as session:
+        return await session.call_tool(tool, arguments)
+
+
+def _payload(result) -> dict[str, Any]:
+    if result.structuredContent is not None:
+        return result.structuredContent
+    return json.loads(result.content[0].text)
+
+
+@pytest.mark.parametrize("tool", _GATEWAY_BODY_TOOLS)
+@pytest.mark.parametrize(
+    "body",
+    [["x"], [7], [None], [["idType", "TICKER"]], [{"idType": "TICKER", "idValue": "AAPL"}, "x"]],
+    ids=["string", "number", "null", "array", "object-then-string"],
+)
+async def test_array_body_with_a_non_object_item_is_refused_before_the_tool_runs(
+    monkeypatch, tool: str, body: list[Any]
+) -> None:
+    """The schema says a top-level array body holds objects, and the server
+    holds the same line: a client that ignores the schema gets a protocol
+    error naming the body, and neither the catalog nor the upstream client is
+    touched. The last case puts the bad item second, so every item is judged,
+    not only the first."""
+    fake = FakeClient()
+    loads = _route_both_tools_to(monkeypatch, "openfigi_mapping", fake)
+
+    result = await _call_over_protocol(tool, _body_arguments(tool, "openfigi_mapping", body))
+
+    assert result.isError is True, f"{tool} accepted a non-object body item: {body!r}"
+    assert result.content and "body" in result.content[0].text, result.content
+    assert loads == [], "the tool body ran: the refusal must come from argument validation"
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("tool", _GATEWAY_BODY_TOOLS)
+async def test_array_body_of_objects_reaches_the_client_over_the_protocol(
+    monkeypatch, tool: str
+) -> None:
+    """Typing the items must not cost the operation they exist for: an array of
+    objects, with any JSON values inside each object, is delivered to the
+    client exactly as sent."""
+    fake = FakeClient()
+    loads = _route_both_tools_to(monkeypatch, "openfigi_mapping", fake)
+    jobs = [
+        {"idType": "TICKER", "idValue": "AAPL"},
+        {"idType": "TICKER", "idValue": "MSFT", "exchCode": None, "tags": ["x", 1], "rank": 2},
+    ]
+
+    result = await _call_over_protocol(tool, _body_arguments(tool, "openfigi_mapping", jobs))
+
+    assert result.isError is False, result.content
+    assert loads, "the tool body never ran"
+    assert fake.calls == [("POST", "/api/v1/openfigi/mapping", {}, jobs)]
+
+
+@pytest.mark.parametrize("tool", _GATEWAY_BODY_TOOLS)
+async def test_object_and_null_bodies_keep_the_published_contract_over_the_protocol(
+    monkeypatch, tool: str
+) -> None:
+    """The published listing describes body as object or null, and typing the
+    array branch narrows neither. An object body carrying nested arrays of
+    scalars (as several catalog bodies do) reaches the client unchanged, and a
+    null body still passes argument validation, so the tool itself answers
+    that this operation needs a body."""
+    fake = FakeClient()
+    loads = _route_both_tools_to(monkeypatch, "openfigi_map", fake)
+    body = {
+        "jobs": [{"idType": "TICKER", "idValue": "AAPL"}],
+        "symbols": ["AAPL", "MSFT"],
+        "asns": [15169],
+    }
+
+    sent = await _call_over_protocol(tool, _body_arguments(tool, "openfigi_map", body))
+
+    assert sent.isError is False, sent.content
+    assert fake.calls == [("POST", "/api/v1/openfigi/map", {}, body)]
+
+    loads.clear()
+    absent = await _call_over_protocol(tool, _body_arguments(tool, "openfigi_map", None))
+
+    assert loads, "a null body was refused before the tool ran"
+    assert len(fake.calls) == 1, "a null body reached the client"
+    missing = {"call_endpoint": "missing", "fetch_data": "needs_params"}[tool]
+    assert _payload(absent)[missing] == ["body"]
+
+
+# ---- The call_endpoint span behind fetch_data names its operation ----
+
+
+class _CaptureSpan:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.attributes: dict[str, object] = {}
+
+    def set_attribute(self, key: str, value: object) -> None:
+        self.attributes[key] = value
+
+    def set_status(self, status: object) -> None:
+        self.status = status
+
+    def end(self) -> None:
+        self.ended = True
+
+
+class _CaptureTracer:
+    def __init__(self) -> None:
+        self.spans: list[_CaptureSpan] = []
+
+    def start_span(self, name: str) -> _CaptureSpan:
+        span = _CaptureSpan(name)
+        self.spans.append(span)
+        return span
+
+
+async def test_fetch_data_delegation_names_the_operation_on_the_inner_span(monkeypatch) -> None:
+    """fetch_data delegates to the DECORATED call_endpoint, so every delegated
+    call emits a second span. The decorator reads operation_id from kwargs
+    only (a positional first argument may be a raw query on other tools), and
+    fetch_data passed it positionally - 155 call_endpoint failures over 90
+    days carried no operation at all, one for one with fetch_data's own."""
+    from sugra_api_mcp import observability
+
+    tracer = _CaptureTracer()
+    monkeypatch.setattr(observability, "_TRACER", tracer)
+    monkeypatch.setattr(gateway, "load_catalog", _fixture_catalog)
+    monkeypatch.setattr(gateway, "get_client", lambda: FakeClient())
+
+    result = await gateway.fetch_data(query="AAPL stock price", params={"symbol": "AAPL"})
+
+    assert "data" in result
+    inner = [span for span in tracer.spans if span.name == "mcp.tool.call_endpoint"]
+    assert len(inner) == 1
+    assert inner[0].attributes.get("mcp.operation_id") == "quotes_symbol_price"
 

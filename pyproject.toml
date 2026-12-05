@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sugra-api-mcp"
-version = "0.9.2"
-description = "Gateway connector between LLM agents and Sugra API world data through a bundled endpoint catalog and operation_id calls. Works with Anthropic Claude, OpenAI GPT, Google Gemini, xAI, and any MCP-enabled IDE."
+version = "0.14.1"
+description = "Connect AI agents to primary sources - markets, macro, news, earth, network, entities and research."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
@@ -15,33 +15,32 @@ authors = [
 maintainers = [
     { name = "Arman Obosyan", email = "arman@sugra.systems" },
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 keywords = [
     "mcp",
+    "mcp-server",
     "model-context-protocol",
-    "sugra",
-    "finance",
-    "macro",
-    "claude",
     "ai-agents",
     "llm",
+    "sugra",
     "data",
+    "primary-sources",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
-    "mcp>=1.23.0,<2",
+    "mcp>=1.30.0,<2",
     "httpx>=0.27",
     "pydantic>=2.9",
+    "jsonschema>=4.20",
 ]
 
 [project.optional-dependencies]
@@ -67,8 +66,10 @@ dev = [
 sugra-api-mcp = "sugra_api_mcp.__main__:main"
 
 [project.urls]
-Homepage = "https://sugra.ai"
-Documentation = "https://docs.sugra.ai"
+Homepage = "https://mcp.sugra.ai"
+Website = "https://sugra.systems"
+Documentation = "https://docs.sugra.ai/doc-2263382"
+Changelog = "https://docs.sugra.ai/doc-2263381"
 Repository = "https://github.com/Sugra-Systems/sugra-api-mcp"
 Issues = "https://github.com/Sugra-Systems/sugra-api-mcp/issues"
 Security = "https://github.com/Sugra-Systems/sugra-api-mcp/blob/main/SECURITY.md"
@@ -78,10 +79,13 @@ packages = ["sugra_api_mcp"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "sugra_api_mcp/catalog/data/endpoints.json" = "sugra_api_mcp/catalog/data/endpoints.json"
+"sugra_api_mcp/catalog/data/typed_tools.json" = "sugra_api_mcp/catalog/data/typed_tools.json"
+"sugra_api_mcp/skills_index.json" = "sugra_api_mcp/skills_index.json"
+"sugra_api_mcp/THIRD_PARTY_NOTICES.txt" = "sugra_api_mcp/THIRD_PARTY_NOTICES.txt"
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
@@ -92,6 +96,6 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.13"
 strict = true
 warn_unused_configs = true
